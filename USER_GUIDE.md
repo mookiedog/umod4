@@ -213,7 +213,7 @@ Three ideas to know:
 * The **boot selector** is an ordered list that says which library image (or combination of images) the ECU should run when the ignition goes on.
 * **Limp mode** is the fallback.
   If nothing in the selector loads, the umod4 gives the ECU a built-in image.
-  The limp-mode maps currently are from a stock 549USA.
+  The limp-mode image is the UM4 code combined with the maps from a stock European RP58.
   (Someone who builds their own firmware can choose other maps: see [Bin Files](eprom_lib/bin_files/README.md).)
   Depending on the extent of mods to your driveline, these maps should allow the engine to run (though perhaps badly), and hopefully get you home.
 
@@ -365,7 +365,7 @@ In the boot selector section, each row has two choices:
 Entries are tried from the top.
 The first one that loads successfully is what the ECU runs.
 If an entry fails (a missing or corrupted image, say), the umod4 tries the next one.
-If they all fail, it uses limp mode: the built-in UM4 code with its own 549USA maps, which is always available.
+If they all fail, it uses limp mode: the built-in UM4 code with the maps from a stock European RP58, which is always available.
 
 A sensible selector, to run datalogging code combined with your own tweaked maps:
 
