@@ -206,6 +206,12 @@ private:
     uint32_t auth_next_retry_ms_;   // tick time (ms) before which no retry is made
     uint32_t auth_last_fail_ms_;    // tick time (ms) of the last failed join (bad auth)
 
+    // Bookkeeping for the one-line JOIN summary printed when the station gets an IP.
+    // Reset after each report, so a later re-join after a dropout is reported on its own.
+    int join_attempts_;             // times CONNECTING was entered since the last report
+    bool join_ap_fallback_;         // the WP had to drop to AP mode before this join worked
+    uint32_t join_start_ms_;        // tick time (ms) when the first attempt of this join began
+
     // WiFi station credentials
     char wifiSsid_[64];
     char wifiPassword_[64];

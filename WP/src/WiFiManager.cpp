@@ -96,6 +96,9 @@ WiFiManager::WiFiManager()
     auth_retries_ = 0;
     auth_next_retry_ms_ = 0;
     auth_last_fail_ms_ = 0;
+    join_attempts_ = 0;
+    join_ap_fallback_ = false;
+    join_start_ms_ = 0;
     discovery_pcb_ = NULL;
     discovery_countdown_ = 0;  // broadcast on first CONNECTED tick
     server_discovered_ = false;
@@ -298,6 +301,14 @@ void WiFiManager::WiFiManager_task()
 
             case State::CHECK_WIFI_ALLOWED:
                 if (wifiSsid_[0] == '\0') {
+                    // Tell the test harness this boot is not going to join, so it does not
+                    // report a missing JOIN line (see the JOIN line in WAITING_FOR_IP).
+                    static bool no_cred_reported = false;
+                    if (!no_cred_reported) {
+                        no_cred_reported = true;
+                        printf("WiFiMgr: JOIN result=no_credentials attempts=0 join_ms=0 boot_ms=%lu\n",
+                               (unsigned long)pdTICKS_TO_MS(xTaskGetTickCount()));
+                    }
                     WIFI_PRINTF("WiFiMgr: No WiFi credentials - entering AP mode\n");
                     state_ = State::AP_STARTING;
                 } else {
@@ -312,6 +323,10 @@ void WiFiManager::WiFiManager_task()
                 break;
 
             case State::CONNECTING:
+                if (join_attempts_ == 0) {
+                    join_start_ms_ = pdTICKS_TO_MS(xTaskGetTickCount());
+                }
+                join_attempts_++;
                 WIFI_PRINTF("WiFiMgr: Connecting to SSID: %s\n", wifiSsid_);
                 {
                     int err = cyw43_arch_wifi_connect_timeout_ms(
@@ -356,6 +371,21 @@ void WiFiManager::WiFiManager_task()
                     const ip4_addr_t* addr = netif_ip4_addr(n);
 
                     if (addr && addr->addr != 0) {
+                        // One line per join, printed whether or not the "wifi" trace is on.
+                        // The test runner reads it to track how often the first attempt fails.
+                        // result: clean = joined on the first attempt, retry = needed another
+                        // attempt but never left STA mode, ap_fallback = dropped to AP mode first.
+                        {
+                            const uint32_t now_ms = pdTICKS_TO_MS(xTaskGetTickCount());
+                            const char* result = join_ap_fallback_ ? "ap_fallback"
+                                               : (join_attempts_ > 1 ? "retry" : "clean");
+                            printf("WiFiMgr: JOIN result=%s attempts=%d join_ms=%lu boot_ms=%lu\n",
+                                   result, join_attempts_,
+                                   (unsigned long)(now_ms - join_start_ms_), (unsigned long)now_ms);
+                        }
+                        join_attempts_ = 0;
+                        join_ap_fallback_ = false;
+
                         WIFI_PRINTF("WiFiMgr: Connected! IP: %s\n", ip4addr_ntoa(addr));
 
                         // The credentials work, so forget any earlier failure.  Leaving
@@ -500,6 +530,7 @@ void WiFiManager::WiFiManager_task()
                                     ? g_flash_config.ap_password
                                     : ap_ssid_resolved_;
 
+                join_ap_fallback_ = true;
                 WIFI_PRINTF("WiFiMgr: Starting AP mode SSID='%s'\n", ap_ssid_resolved_);
                 cyw43_arch_enable_ap_mode(ap_ssid_resolved_, ap_pw, CYW43_AUTH_WPA2_AES_PSK);
 

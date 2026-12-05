@@ -32,6 +32,7 @@ import io
 import sys
 import os
 import importlib
+import re
 import subprocess
 import time
 
@@ -71,12 +72,26 @@ class Results:
         self._suite_output = {}   # suite_name -> captured stdout text
         self._suite_ch0    = {}   # suite_name -> WP printf (ch0) text
         self._suite_heap   = {}   # suite_name -> (remaining, free)
+        self.secrets       = []   # literal values (WiFi/AP passwords) to mask in everything written to disk
+        self._spans        = []   # (monotonic start time, suite name), to place a late join in its suite
         self._suite        = "preflight"
         self._t0           = time.monotonic()
         self.retries        = 0
 
+    # The WP prints the whole /api/config body to RTT when it is provisioned, passwords included,
+    # and the report copies that output.  Mask the JSON values and any literal secret we were given.
+    _SECRET_JSON_RE = re.compile(r'("(?:wifi_password|ap_password)"\s*:\s*")([^"]*)(")')
+
+    def redact(self, text):
+        text = self._SECRET_JSON_RE.sub(r"\1<redacted>\3", text)
+        for secret in self.secrets:
+            if secret and len(secret) >= 4:
+                text = text.replace(secret, "<redacted>")
+        return text
+
     def start_suite(self, name):
         self._suite = name
+        self._spans.append((time.monotonic(), name))
 
     def start(self, name):
         print(f"  ----  {name}", end="\r", file=sys.__stdout__, flush=True)
@@ -111,6 +126,105 @@ class Results:
 
     def record_ch0_output(self, suite_name, text):
         self._suite_ch0[suite_name] = text
+
+    # ---- WiFi join tracking ------------------------------------------------------------------
+    # The WP prints one "WiFiMgr: JOIN result=..." line each time it gets an IP.  The first join
+    # attempt after a reboot sometimes fails (seen with a UniFi AP firmware); the firmware retries
+    # and recovers, so no suite fails, but how often it happens is worth watching.  RttCapture
+    # keeps every boot banner and JOIN line with its arrival time across the whole run.  After the
+    # last suite, judge_wifi_joins() pairs each boot with the join that follows it, so a join that
+    # lands after the suite that caused the reboot is still seen.  None of this fails the run.
+
+    WIFI_JOIN_WINDOW_S = 30.0    # a boot must live this long before "no JOIN line" counts
+
+    def _suite_at(self, t):
+        name = None
+        for start, suite in self._spans:
+            if start <= t:
+                name = suite
+        return name or "wifi_joins"
+
+    def judge_wifi_joins(self, events, end_time, window_s=WIFI_JOIN_WINDOW_S):
+        """events: RttCapture.wifi_events().  end_time: monotonic time of the end of the capture."""
+        self._joins = []            # (result, attempts, join_ms, boot_ms)
+        # One line per boot banner / JOIN line, for the report: seconds since the first suite started.
+        t_ref = self._spans[0][0] if self._spans else (events[0][0] if events else 0.0)
+        self._wifi_timeline = []
+        for t, kind, f in events:
+            if kind == "disconnect":
+                what = "(RTT port disconnected)"
+            elif kind == "connect":
+                what = "(RTT port connected)"
+            elif kind == "boot":
+                what = "boot banner"
+            else:
+                what = f"JOIN result={f[0]} attempts={f[1]} join_ms={f[2]} boot_ms={f[3]}"
+            self._wifi_timeline.append(f"{t - t_ref:8.1f} s  {self._suite_at(t):<20} {what}")
+        self._wifi_never = 0        # boots that lived past the window without a JOIN line
+        self._wifi_cut_short = 0    # boots reset again before a join could be expected
+        self._wifi_no_cred = 0      # boots with no credentials: not expected to join
+        # Drop any earlier judgement (judge may be called twice if the run is retried).
+        self._entries = [e for e in self._entries if not e[2].startswith("wifi_")]
+
+        # Connect/disconnect events are for the timeline, and to know when we stopped being able to see.
+        blind_at = [ev[0] for ev in events if ev[1] == "disconnect"]
+        events = [ev for ev in events if ev[1] in ("boot", "join")]
+        boots = [i for i, ev in enumerate(events) if ev[1] == "boot"]
+        # A JOIN seen before any boot banner belongs to a boot that began before capture started.
+        groups = []
+        if events and events[0][1] != "boot":
+            groups.append((None, 0, boots[0] if boots else len(events)))
+        for n, i in enumerate(boots):
+            groups.append((events[i][0], i + 1, boots[n + 1] if n + 1 < len(boots) else len(events)))
+
+        for t_boot, lo, hi in groups:
+            joins = [ev for ev in events[lo:hi] if ev[1] == "join"]
+            if not joins:
+                if t_boot is None:
+                    continue
+                t_next = events[hi][0] if hi < len(events) else end_time
+                # If the RTT connection dropped first (OpenOCD stopped, usually to reflash), nobody
+                # saw what the boot did after that, so the boot was only observed up to there.
+                t_next = min([t_next] + [t for t in blind_at if t > t_boot])
+                if t_next - t_boot >= window_s:
+                    self._wifi_never += 1
+                    self._entries.append(("WARN", self._suite_at(t_boot), "wifi_no_join",
+                        f"no JOIN line within {window_s:.0f} s of a boot (WiFi credentials were set)"))
+                else:
+                    self._wifi_cut_short += 1
+                continue
+            for t, _kind, f in joins:
+                result, attempts, join_ms, boot_ms = f
+                if result == "no_credentials":
+                    self._wifi_no_cred += 1
+                    continue
+                self._joins.append(f)
+                if result != "clean":
+                    self._entries.append(("WARN", self._suite_at(t), f"wifi_join_{result}",
+                        f"first join attempt failed: {attempts} attempt(s), connected "
+                        f"{join_ms / 1000:.1f} s after the first attempt (boot + {boot_ms / 1000:.1f} s)"))
+
+    def wifi_join_summary(self):
+        """One line for the report header, or "" if no boot or join was seen."""
+        joins = getattr(self, "_joins", [])
+        extras = []
+        if getattr(self, "_wifi_never", 0):
+            extras.append(f"{self._wifi_never} boot(s) never joined")
+        if getattr(self, "_wifi_cut_short", 0):
+            extras.append(f"{self._wifi_cut_short} boot(s) reset before a join could be expected")
+        if getattr(self, "_wifi_no_cred", 0):
+            extras.append(f"{self._wifi_no_cred} boot(s) without credentials")
+        if not joins and not extras:
+            return ""
+        clean = sum(1 for j in joins if j[0] == "clean")
+        retry = sum(1 for j in joins if j[0] == "retry")
+        apfb  = sum(1 for j in joins if j[0] == "ap_fallback")
+        text  = f"{len(joins)} join(s): {clean} clean, {retry} needed a retry, {apfb} fell back to AP mode"
+        if joins:
+            text += f" (slowest {max(j[2] for j in joins) / 1000:.1f} s)"
+        if extras:
+            text += "; " + "; ".join(extras)
+        return text
 
     def record_heap(self, suite_name, remaining, free):
         self._suite_heap[suite_name] = (remaining, free)
@@ -156,8 +270,11 @@ class Results:
             f"**Run:** {run_time}",
             f"**Duration:** {duration:.1f} s",
             f"**Status:** {overall} — {summary}",
-            "", "---", "",
         ]
+        joins_line = self.wifi_join_summary()
+        if joins_line:
+            lines.append(f"**WiFi joins:** {joins_line}")
+        lines += ["", "---", ""]
 
         # Group entries by suite, preserving run order
         suites_seen  = []
@@ -197,10 +314,16 @@ class Results:
                 lines.append("```")
             lines.append("")
 
+        timeline = getattr(self, "_wifi_timeline", [])
+        if timeline:
+            lines += ["---", "", "## WiFi boot/join timeline (seconds since the first suite started)", "", "```"]
+            lines += timeline
+            lines += ["```", ""]
+
         lines += ["---", "", summary]
 
         with open(path, "w") as f:
-            f.write("\n".join(lines) + "\n")
+            f.write(self.redact("\n".join(lines) + "\n"))
 
         latest = os.path.join(os.path.dirname(path), "latest.md")
         shutil.copy2(path, latest)
@@ -215,7 +338,7 @@ class Results:
                     line = f"{suite}/{name}"
                     if detail:
                         line += f": {detail}"
-                    f.write(line + "\n")
+                    f.write(self.redact(line) + "\n")
         elif os.path.exists(failures_path):
             os.remove(failures_path)
 
@@ -476,6 +599,7 @@ def main():
     report_path = os.path.join(report_dir, f"run_{run_ts}.md")
 
     results = Results()
+    results.secrets = [args.password, args.ap_password]
     ocd     = OpenOCD(verbose=False)
     ch0     = RttCapture(RTT_PORT_BASE + 0)   # WP printf; reconnects automatically
 
@@ -611,6 +735,12 @@ def main():
             except Exception as e:
                 print(f"Post-run cleanup failed (non-fatal): {e}",
                       file=sys.__stdout__, flush=True)
+        # WiFi joins: let the last boot finish joining, then pair every boot with its join.
+        try:
+            ch0.wait_for_pending_join(Results.WIFI_JOIN_WINDOW_S)
+            results.judge_wifi_joins(ch0.wifi_events(), time.monotonic())
+        except Exception as e:
+            print(f"WiFi join check failed (non-fatal): {e}", file=sys.__stdout__, flush=True)
         ch0.stop()
         ocd.stop()
         ensure_detached(CMSIS_DAP_HW_ID)
@@ -623,6 +753,9 @@ def main():
     if aborted:
         summary += f"  •  {aborted} aborted"
     print(f"{'OK' if results.all_passed else 'FAILED'}  {summary}")
+    joins_line = results.wifi_join_summary()
+    if joins_line:
+        print(f"WiFi joins: {joins_line}")
     print(f"Report: {report_path}")
     sys.exit(0 if results.all_passed else 1)
 

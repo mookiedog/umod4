@@ -7,6 +7,7 @@ RttChannel wraps a TCP socket to one OpenOCD RTT server port.
 - command(cmd, timeout) sends a command and returns the matching JSON reply
 """
 
+import re
 import socket
 import threading
 import time
@@ -35,8 +36,42 @@ class RttCapture:
         self._lock   = threading.Lock()
         self._stop   = threading.Event()
         self._mark   = 0
+        self._events = []      # (monotonic_time, kind, fields) in arrival order, across every reboot
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    # The WP prints one "WiFiMgr: JOIN ..." line each time it gets an IP (or, once per boot, when
+    # it has no credentials and will not try), whatever the trace settings.  Boot banners and
+    # JOIN lines are kept with their arrival time so the runner can pair each boot with its join
+    # after the suites are done, even when the join lands after the suite that caused the reboot.
+    _BOOT_RE = re.compile(r"WP Core 0 booting")
+    _JOIN_RE = re.compile(r"WiFiMgr: JOIN result=(\w+) attempts=(\d+) join_ms=(\d+) boot_ms=(\d+)")
+
+    def _note(self, line):
+        now = time.monotonic()
+        if self._BOOT_RE.search(line):
+            self._events.append((now, "boot", None))
+            return
+        m = self._JOIN_RE.search(line)
+        if m:
+            self._events.append((now, "join", (m[1], int(m[2]), int(m[3]), int(m[4]))))
+
+    def wifi_events(self):
+        """Snapshot of [(monotonic_time, 'boot'|'join', fields)] in arrival order."""
+        with self._lock:
+            return list(self._events)
+
+    def wait_for_pending_join(self, window_s, poll_s=0.5):
+        """If the newest boot is less than window_s old and has not produced a JOIN line yet,
+        wait (up to what is left of the window) for one.  Returns when it arrives or time is up."""
+        while True:
+            ev = [e for e in self.wifi_events() if e[1] in ("boot", "join")]
+            if not ev or ev[-1][1] == "join":
+                return
+            left = window_s - (time.monotonic() - ev[-1][0])
+            if left <= 0:
+                return
+            time.sleep(min(poll_s, left))
 
     def stop(self):
         self._stop.set()
@@ -64,6 +99,8 @@ class RttCapture:
                     time.sleep(0.5)
                     continue
                 buf = b""
+                with self._lock:
+                    self._events.append((time.monotonic(), "connect", None))
                 while not self._stop.is_set():
                     sock.settimeout(0.1)
                     try:
@@ -77,11 +114,16 @@ class RttCapture:
                             buf  = buf[idx + 1:]
                             with self._lock:
                                 self._lines.append(line)
+                                self._note(line)
                     except socket.timeout:
                         pass
                     except OSError:
                         break
                 sock.close()
+                if not self._stop.is_set():
+                    # Nothing can be seen until the next connect, so a boot can only be judged up to here.
+                    with self._lock:
+                        self._events.append((time.monotonic(), "disconnect", None))
             except Exception:
                 time.sleep(0.5)
 
