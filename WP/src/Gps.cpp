@@ -97,6 +97,10 @@ Gps::Gps(Uart* _uart) /*: UartCallback()*/
     latitude_degrees = 0.0;
     longitude_degrees = 0.0;
     speed_mph_ = 0.0f;
+    fast_held_ = false;
+    fast_running_ = false;
+    fast_start_ms_ = 0;
+    fast_last_ms_ = 0;
 
     // Flag that we have never seen any fixtype yet
     fixType = -1;
@@ -305,6 +309,38 @@ void Gps::process_NAV_TIMELS(uint8_t* payload)
 }
 
 // ----------------------------------------------------------------------------------
+// Track how long good fixes have continuously shown a speed above FAST_SPEED_MPH.
+void Gps::updateMovingFast(bool fixGood, float speedMph)
+{
+    const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+
+    if (!fixGood || speedMph <= FAST_SPEED_MPH) {
+        fast_running_ = false;
+        fast_held_ = false;
+        return;
+    }
+
+    if (!fast_running_ || (now_ms - fast_last_ms_) > FAST_MAX_GAP_MS) {
+        fast_running_ = true;
+        fast_start_ms_ = now_ms;
+        fast_held_ = false;
+    }
+    fast_last_ms_ = now_ms;
+
+    if ((now_ms - fast_start_ms_) >= FAST_HOLD_MS) {
+        fast_held_ = true;
+    }
+}
+
+bool Gps::isMovingFast() const
+{
+    // Read the timestamp before the clock so the age can not come out negative
+    const uint32_t last_ms = fast_last_ms_;
+    const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    return fast_held_ && (now_ms - last_ms) <= FAST_MAX_GAP_MS;
+}
+
+// ----------------------------------------------------------------------------------
 void Gps::process_NAV_PVT(uint8_t* payload)
 {
     // NAV-PVT
@@ -435,6 +471,14 @@ void Gps::process_NAV_PVT(uint8_t* payload)
         if (dateValid) printf("%04u/%02u/%02u ", _year, _month, _day);
         if (timeValid) printf("%02u:%02u:%02u %09ld", _hours, _mins, _secs, _nanos);
     }
+
+    // Flags byte bit 0 is gnssFixOK: the receiver says this fix is within its limits.
+    // sAcc is its estimate of how accurate the speed is, in mm/s.
+    const bool fixOk = (get_uint8_t(payload, 21) & 0x01) != 0;
+    const uint32_t sAcc = get_uint32_t(payload, 68);
+    const bool fixGood = ((_fixType == 2) || (_fixType == 3)) && fixOk && (sAcc <= FAST_MAX_SACC_MM_PER_S);
+    updateMovingFast(fixGood, get_int32_t(payload, 60) / 447.04f);
+    if (dbg) printf(" OK%u sAcc=%lu ", fixOk ? 1 : 0, (unsigned long)sAcc);
 
     if ((_fixType == 2) || (_fixType == 3)) {
         int32_t rawLat = get_int32_t(payload, 28);

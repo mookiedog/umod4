@@ -36,6 +36,11 @@ class Gps : public Psm
 
     bool getLocation(float* latitude_degrees, float* longitude_degrees);
     float getSpeedMph() const { return speed_mph_; }
+
+    // True only when trustworthy fixes have shown a speed above FAST_SPEED_MPH
+    // continuously for FAST_HOLD_MS.  Use this, not getSpeedMph(), for any decision
+    // that is hard to undo: a single bad indoor fix can report a high speed.
+    bool isMovingFast() const;
     void getHealth(GpsHealth* out) const;
 
     void sendUbxMsg(uint8_t ubxClass, uint8_t ubxId, const uint8_t* payload, uint16_t payloadLength);
@@ -70,6 +75,18 @@ class Gps : public Psm
     float longitude_degrees;
     bool locationKnown;
     float speed_mph_;
+
+    void updateMovingFast(bool fixGood, float speedMph);
+
+    #define FAST_SPEED_MPH          20.0f
+    #define FAST_HOLD_MS            5000u   // how long the speed must stay up
+    #define FAST_MAX_GAP_MS         1000u   // a longer gap between good fixes starts over
+    #define FAST_MAX_SACC_MM_PER_S  2000u   // receiver's own speed accuracy estimate
+
+    volatile bool fast_held_;
+    bool fast_running_;
+    uint32_t fast_start_ms_;
+    volatile uint32_t fast_last_ms_;
 
     Uart* uart;
     TaskHandle_t gps_taskHandle;

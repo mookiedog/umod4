@@ -555,8 +555,8 @@ void WiFiManager::WiFiManager_task()
             case State::AP_ACTIVE:
             {
                 // Shut down radio if bike is moving
-                if (gps_ != nullptr && gps_->getSpeedMph() > 20.0f) {
-                    WIFI_PRINTF("WiFiMgr: Speed > 20 MPH - shutting down radio\n");
+                if (gps_ != nullptr && gps_->isMovingFast()) {
+                    WIFI_PRINTF("WiFiMgr: Moving fast (%.1f MPH) - shutting down radio\n", gps_->getSpeedMph());
                     state_ = State::RADIO_OFF;
                     break;
                 }
